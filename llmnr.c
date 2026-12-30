@@ -179,59 +179,76 @@ int main() {
         return 1;
     }
 
-    // Join the LLMNR multicast group (224.0.0.252) on every interface.
-    // IP_ADD_MEMBERSHIP with INADDR_ANY only joins on the default interface
-    // on this kernel, so we enumerate all interfaces and join on each one.
-    // ip_mreq: multicast request struct. imr_multiaddr = group address.
-    // imr_interface = the interface's IP to join on.
-    struct ifaddrs *ifas = NULL;
-    if (getifaddrs(&ifas) == 0) {
-        for (struct ifaddrs *ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
-            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET) continue;
-            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
-            if (sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) continue;
-            struct ip_mreq mreq;  // mreq = multicast group membership request
-            mreq.imr_multiaddr.s_addr = inet_addr(MCAST);   // MCAST = 224.0.0.252
-            mreq.imr_interface.s_addr = sin->sin_addr.s_addr; // join on this interface
-            if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
-                perror("setsockopt IP_ADD_MEMBERSHIP");
-            } else {
-                char ipstr[16];
-                inet_ntop(AF_INET, &sin->sin_addr, ipstr, sizeof(ipstr));
-                printf("joined multicast on %s (%s)\n", ifa->ifa_name, ipstr);
-                fflush(stdout);
-            }
-        }
-        freeifaddrs(ifas);
-    }
+    // Track which interfaces we have already joined multicast on.
+    // At boot, rndis0 may not exist yet, so we re-check periodically.
+    struct in_addr joined[16];
+    int njoined = 0;
+
+    // Helper: join multicast on any new interfaces that have appeared.
+    // Called at startup and every 5 seconds to catch rndis0 after boot.
+    #define JOIN_MULTICAST() do { \
+        struct ifaddrs *_ifas = NULL; \
+        if (getifaddrs(&_ifas) == 0) { \
+            for (struct ifaddrs *_ifa = _ifas; _ifa != NULL; _ifa = _ifa->ifa_next) { \
+                if (_ifa->ifa_addr == NULL || _ifa->ifa_addr->sa_family != AF_INET) continue; \
+                struct sockaddr_in *_sin = (struct sockaddr_in *)_ifa->ifa_addr; \
+                if (_sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) continue; \
+                int _already = 0; \
+                for (int _i = 0; _i < njoined; _i++) { \
+                    if (joined[_i].s_addr == _sin->sin_addr.s_addr) { _already = 1; break; } \
+                } \
+                if (_already) continue; \
+                struct ip_mreq _mreq; \
+                _mreq.imr_multiaddr.s_addr = inet_addr(MCAST); \
+                _mreq.imr_interface.s_addr = _sin->sin_addr.s_addr; \
+                if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &_mreq, sizeof(_mreq)) == 0) { \
+                    if (njoined < 16) joined[njoined++] = _sin->sin_addr; \
+                    char _ipstr[16]; \
+                    inet_ntop(AF_INET, &_sin->sin_addr, _ipstr, sizeof(_ipstr)); \
+                    printf("joined multicast on %s (%s)\n", _ifa->ifa_name, _ipstr); \
+                    fflush(stdout); \
+                } \
+            } \
+            freeifaddrs(_ifas); \
+        } \
+    } while(0)
+
+    JOIN_MULTICAST();
 
     printf("listening: 0.0.0.0 on UDP/%d\n", PORT);
     fflush(stdout);
 
     while (1) {
+        // Wait for a packet or timeout after 5 seconds.
+        // On timeout, re-check for new interfaces (rndis0 may appear after boot).
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        int ready = select(sock + 1, &rfds, NULL, NULL, &tv);
+        if (ready < 0) continue;
+        if (ready == 0) {
+            JOIN_MULTICAST();
+            continue;
+        }
+
         unsigned char buf[512];
         struct sockaddr_in src;
         socklen_t srclen = sizeof(src);
 
-        // Use recvmsg to get the destination IP via IP_PKTINFO
-        // recvmsg() uses msghdr to describe where to put the received data.
-        // msg_name/msg_namelen: sender's address (output, filled by kernel)
-        // msg_iov/msg_iovlen: scatter-gather buffer (iov = I/O vector, like C++ iovec)
-        // msg_control/msg_controllen: ancillary data buffer for CMSG (control messages)
         struct msghdr msg;
         memset(&msg, 0, sizeof(msg));
         msg.msg_name = &src;
         msg.msg_namelen = srclen;
 
-        // iovec: a single buffer descriptor {base pointer, length}
         struct iovec iov;
         iov.iov_base = buf;
         iov.iov_len = sizeof(buf);
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
 
-        // cmbuf holds ancillary data returned by the kernel.
-        // CMSG_SPACE computes how much space is needed for one control message.
         char cmbuf[CMSG_SPACE(sizeof(struct in_pktinfo))];
         memset(cmbuf, 0, sizeof(cmbuf));
         msg.msg_control = cmbuf;
@@ -240,16 +257,10 @@ int main() {
         int n = recvmsg(sock, &msg, 0);
         if (n <= 0) continue;
 
-        // in_pktinfo: kernel fills this with the destination IP of the received packet.
-        // ipi_spec_dst = the specific destination IP (which interface got it)
-        // ipi_addr = the local address the socket is bound to
-        // ipi_ifindex = interface index number
         struct in_addr recv_ip = {0};
         for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
              cmsg != NULL;
              cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-            // cmsghdr: control message header. cmsg_level=IPPROTO_IP, cmsg_type=IP_PKTINFO
-            // CMSG_DATA extracts the payload (struct in_pktinfo) from the control message
             if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO) {
                 struct in_pktinfo *pi = (struct in_pktinfo *)CMSG_DATA(cmsg);
                 if (pi->ipi_spec_dst.s_addr != 0) {
@@ -261,8 +272,9 @@ int main() {
             }
         }
 
-        if (recv_ip.s_addr == 0) continue; // no destination info
+        if (recv_ip.s_addr == 0) continue;
         handle_query(sock, recv_ip, buf, n, &src);
     }
+
     return 0;
 }
