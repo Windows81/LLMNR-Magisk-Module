@@ -6,7 +6,7 @@
 #include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <linux/ip.h>
+#include <ifaddrs.h>
 
 #define NAME "phone"
 #define TTL 30
@@ -179,16 +179,30 @@ int main() {
         return 1;
     }
 
-    // Join the LLMNR multicast group (224.0.0.252) on all interfaces.
-    // ip_mreq: multicast request struct. imr_multiaddr is the group address.
-    // imr_interface = INADDR_ANY means "join on every interface", not just one.
-    struct ip_mreq mreq;
-    mreq.imr_multiaddr.s_addr = inet_addr(MCAST);
-    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-    if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
-        perror("setsockopt IP_ADD_MEMBERSHIP");
-        close(sock);
-        return 1;
+    // Join the LLMNR multicast group (224.0.0.252) on every interface.
+    // IP_ADD_MEMBERSHIP with INADDR_ANY only joins on the default interface
+    // on this kernel, so we enumerate all interfaces and join on each one.
+    // ip_mreq: multicast request struct. imr_multiaddr = group address.
+    // imr_interface = the interface's IP to join on.
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) == 0) {
+        for (struct ifaddrs *ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
+            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET) continue;
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            if (sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) continue;
+            struct ip_mreq mreq;  // mreq = multicast group membership request
+            mreq.imr_multiaddr.s_addr = inet_addr(MCAST);   // MCAST = 224.0.0.252
+            mreq.imr_interface.s_addr = sin->sin_addr.s_addr; // join on this interface
+            if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+                perror("setsockopt IP_ADD_MEMBERSHIP");
+            } else {
+                char ipstr[16];
+                inet_ntop(AF_INET, &sin->sin_addr, ipstr, sizeof(ipstr));
+                printf("joined multicast on %s (%s)\n", ifa->ifa_name, ipstr);
+                fflush(stdout);
+            }
+        }
+        freeifaddrs(ifas);
     }
 
     printf("listening: 0.0.0.0 on UDP/%d\n", PORT);
