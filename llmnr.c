@@ -179,6 +179,10 @@ int main() {
         return 1;
     }
 
+    // Standard approach for dynamic interface discovery:
+    // "To join newly created interfaces in background, the application must
+    // start a thread which rejoins on all interfaces every N seconds."
+    // https://stackoverflow.com/questions/50817481/joining-to-multicast-groups-on-newly-created-interfaces-with-ip-add-membership
     // Track which interfaces we have already joined multicast on.
     // At boot, rndis0 may not exist yet, so we re-check periodically.
     struct in_addr joined[16];
