@@ -14,13 +14,16 @@
 #define PORT 5355
 
 // Get the IPv4 address of a network interface
-int get_ip(const char *iface, char *ip, size_t len) {
+// iface: interface name (e.g. "rndis0", "wlan0")
+// ip: output buffer for the IP address string
+// len: size of the ip buffer
+int get_ip(const char *iface, char *ip, size_t len) {  // iface = interface name
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "ip -4 addr show %s 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1", iface);
     FILE *f = popen(cmd, "r");
     if (!f) return -1;
-    if (fgets(ip, len, f)) {
-        char *nl = strchr(ip, '\n');
+    if (fgets(ip, len, f)) {  // ip = output buffer, len = buffer size
+        char *nl = strchr(ip, '\n');  // nl = newline pointer
         if (nl) *nl = '\0';
         pclose(f);
         if (strlen(ip) > 0) return 0;
@@ -30,102 +33,117 @@ int get_ip(const char *iface, char *ip, size_t len) {
 }
 
 // Decode a DNS-style compressed name from the packet starting at offset 'off'.
+// data: raw packet bytes
+// n: total packet length
+// off: byte offset to start decoding from (usually 12, after the header)
+// name: output buffer for the decoded hostname
+// end: output pointer to the byte position after the name (for parsing following fields)
 int decode_name(const unsigned char *data, int n, int off, char *name, int *end) {
-    int ni = 0;
+    int ni = 0;  // ni = name index (current write position in name buffer)
     while (off < n && data[off] != 0) {
-        int len = data[off];
-        if (len & 0xC0) { off += 2; break; }
-        if (ni > 0) name[ni++] = '.';
-        memcpy(name + ni, data + off + 1, len);
+        int len = data[off];  // len = length of this label segment
+        if (len & 0xC0) { off += 2; break; }  // 0xC0 = compression pointer (top 2 bits set), skip 2 bytes
+        if (ni > 0) name[ni++] = '.';  // add dot separator between labels
+        memcpy(name + ni, data + off + 1, len);  // copy label bytes (skip the length byte)
         ni += len;
-        off += len + 1;
+        off += len + 1;  // advance past length byte + label bytes
     }
-    name[ni] = '\0';
-    if (off < n && data[off] == 0) off++;
-    *end = off;
+    name[ni] = '\0';  // null-terminate the decoded name
+    if (off < n && data[off] == 0) off++;  // skip the terminating zero byte
+    *end = off;  // end = position after the name (for caller to parse type/class fields)
     return 0;
 }
 
 // Handle an incoming LLMNR query. Build and send a response with the IP
 // that received the query (determined via IP_PKTINFO).
 void handle_query(int sock, struct in_addr recv_ip, unsigned char *buf, int n, struct sockaddr_in *src) {
-    unsigned short tid, flags, qd;
+    // sock: socket descriptor
+    // recv_ip: IP address of the interface that received the query (from IP_PKTINFO)
+    // buf: raw packet bytes received
+    // n: number of bytes received
+    // src: source address (the querier's IP and port)
+    unsigned short tid, flags, qd;  // tid = transaction ID, flags = DNS flags, qd = question count
     memcpy(&tid, buf, 2);
     memcpy(&flags, buf + 2, 2);
     memcpy(&qd, buf + 4, 2);
     tid = ntohs(tid); flags = ntohs(flags); qd = ntohs(qd);
 
-    if (flags & 0x8000) return;
+    if (flags & 0x8000) return;  // 0x8000 = QR bit (query/response). If set, it's a response, skip.
 
     char name[256] = {0};
-    int qend = 0;
+    int qend = 0;  // qend = question end offset (byte position after the question name)
     decode_name(buf, n, 12, name, &qend);
-    unsigned short qtype = 0;
+    unsigned short qtype = 0;  // qtype = question type (1 = A record, 255 = ANY)
     if (qend + 2 <= n) memcpy(&qtype, buf + qend, 2);
     qtype = ntohs(qtype);
 
-    if (strcasecmp(name, NAME) != 0) return;
-    if (qtype != 1 && qtype != 255) return;
+    if (strcasecmp(name, NAME) != 0) return;  // only answer queries for our NAME
+    if (qtype != 1 && qtype != 255) return;    // only A and ANY queries
 
-    char myip[16];
+    char myip[16];  // myip = this interface's IP address as a string
     inet_ntop(AF_INET, &recv_ip, myip, sizeof(myip));
 
-    int question_end = qend + 4;
+    int question_end = qend + 4;  // question_end = end of question section (name + type + class)
 
-    unsigned char resp[512];
-    int roff = 0;
+    unsigned char resp[512];  // resp = response packet buffer
+    int roff = 0;  // roff = response offset (current write position in resp)
 
-    unsigned short h[6];
-    h[0] = htons(tid);
-    h[1] = htons(0x8000);
-    h[2] = htons(1);
-    h[3] = htons(1);
-    h[4] = htons(0);
-    h[5] = htons(0);
+    unsigned short h[6];  // h = DNS header (6 x 16-bit fields = 12 bytes)
+    h[0] = htons(tid);        // transaction ID (echoed from query)
+    h[1] = htons(0x8000);     // flags: 0x8000 = QR bit set (this is a response)
+    h[2] = htons(1);          // QDCOUNT = 1 question
+    h[3] = htons(1);          // ANCOUNT = 1 answer
+    h[4] = htons(0);          // NSCOUNT = 0 authority records
+    h[5] = htons(0);          // ARCOUNT = 0 additional records
     memcpy(resp + roff, h, 12); roff += 12;
 
-    int qsection_len = question_end - 12;
-    memcpy(resp + roff, buf + 12, qsection_len);
+    int qsection_len = question_end - 12;  // length of question section to copy from query
+    memcpy(resp + roff, buf + 12, qsection_len);  // copy question section verbatim
     roff += qsection_len;
 
-    resp[roff++] = 0xC0;
-    resp[roff++] = 0x0C;
-    resp[roff++] = 0x00; resp[roff++] = 0x01;
-    resp[roff++] = 0x00; resp[roff++] = 0x01;
-    resp[roff++] = (TTL >> 24) & 0xFF;
-    resp[roff++] = (TTL >> 16) & 0xFF;
-    resp[roff++] = (TTL >> 8) & 0xFF;
-    resp[roff++] = TTL & 0xFF;
-    resp[roff++] = 0x00; resp[roff++] = 0x04;
-    memcpy(resp + roff, &recv_ip.s_addr, 4);
+    resp[roff++] = 0xC0; resp[roff++] = 0x0C;  // 0xC00C = DNS name compression pointer to offset 12
+    resp[roff++] = 0x00; resp[roff++] = 0x01;  // type = A (IPv4 address)
+    resp[roff++] = 0x00; resp[roff++] = 0x01;  // class = IN (Internet)
+    resp[roff++] = (TTL >> 24) & 0xFF;         // TTL byte 0 (big-endian, 30 seconds)
+    resp[roff++] = (TTL >> 16) & 0xFF;         // TTL byte 1
+    resp[roff++] = (TTL >> 8) & 0xFF;          // TTL byte 2
+    resp[roff++] = TTL & 0xFF;                 // TTL byte 3
+    resp[roff++] = 0x00; resp[roff++] = 0x04;  // RDLENGTH = 4 bytes (IPv4 address)
+    memcpy(resp + roff, &recv_ip.s_addr, 4);    // RDATA = the IP address to return
     roff += 4;
 
-    // Send reply using sendmsg with IP_PKTINFO to set the source address
+    // Send reply using sendmsg with IP_PKTINFO to set the source address.
+    // sendmsg() also uses msghdr to describe the outgoing packet.
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
-    msg.msg_name = src;
+    msg.msg_name = src;          // destination address (the querier)
     msg.msg_namelen = sizeof(*src);
 
+    // iovec: the response buffer to send
     struct iovec iov;
     iov.iov_base = resp;
     iov.iov_len = roff;
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
 
-    // Build ancillary data with IP_PKTINFO to set source address
+    // Ancillary data buffer for IP_PKTINFO.
+    // On send, IP_PKTINFO sets the source IP of the outgoing packet,
+    // so the reply appears to come from the interface that received the query.
     char cmbuf[CMSG_SPACE(sizeof(struct in_pktinfo))];
     memset(cmbuf, 0, sizeof(cmbuf));
     msg.msg_control = cmbuf;
     msg.msg_controllen = sizeof(cmbuf);
 
+    // cmsghdr: fill in the control message header fields
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = IPPROTO_IP;
     cmsg->cmsg_type = IP_PKTINFO;
     cmsg->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+    // in_pktinfo: tell the kernel which source IP to use for this packet
     struct in_pktinfo *pi = (struct in_pktinfo *)CMSG_DATA(cmsg);
-    pi->ipi_spec_dst = recv_ip;
-    pi->ipi_addr.s_addr = 0;
-    pi->ipi_ifindex = 0;
+    pi->ipi_spec_dst = recv_ip;   // source IP = receiving interface's IP
+    pi->ipi_addr.s_addr = 0;      // not needed when spec_dst is set
+    pi->ipi_ifindex = 0;          // let kernel pick the interface
 
     sendmsg(sock, &msg, 0);
     printf("answered %s -> %s (%d bytes)\n", name, myip, roff);
@@ -140,7 +158,9 @@ int main() {
     int reuse = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 
-    // Enable IP_PKTINFO so recvmsg() tells us which interface received the packet
+    // Enable IP_PKTINFO: tells the kernel to include destination interface
+    // info in recvmsg() ancillary data. Without this, we cannot tell which
+    // interface (rndis0, wlan0, etc.) received the packet.
     int pktinfo = 1;
     if (setsockopt(sock, IPPROTO_IP, IP_PKTINFO, &pktinfo, sizeof(pktinfo)) < 0) {
         perror("setsockopt IP_PKTINFO");
@@ -159,8 +179,9 @@ int main() {
         return 1;
     }
 
-    // Join the LLMNR multicast group on all interfaces
-    // We join on INADDR_ANY to receive on every interface
+    // Join the LLMNR multicast group (224.0.0.252) on all interfaces.
+    // ip_mreq: multicast request struct. imr_multiaddr is the group address.
+    // imr_interface = INADDR_ANY means "join on every interface", not just one.
     struct ip_mreq mreq;
     mreq.imr_multiaddr.s_addr = inet_addr(MCAST);
     mreq.imr_interface.s_addr = htonl(INADDR_ANY);
@@ -179,17 +200,24 @@ int main() {
         socklen_t srclen = sizeof(src);
 
         // Use recvmsg to get the destination IP via IP_PKTINFO
+        // recvmsg() uses msghdr to describe where to put the received data.
+        // msg_name/msg_namelen: sender's address (output, filled by kernel)
+        // msg_iov/msg_iovlen: scatter-gather buffer (iov = I/O vector, like C++ iovec)
+        // msg_control/msg_controllen: ancillary data buffer for CMSG (control messages)
         struct msghdr msg;
         memset(&msg, 0, sizeof(msg));
         msg.msg_name = &src;
         msg.msg_namelen = srclen;
 
+        // iovec: a single buffer descriptor {base pointer, length}
         struct iovec iov;
         iov.iov_base = buf;
         iov.iov_len = sizeof(buf);
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
 
+        // cmbuf holds ancillary data returned by the kernel.
+        // CMSG_SPACE computes how much space is needed for one control message.
         char cmbuf[CMSG_SPACE(sizeof(struct in_pktinfo))];
         memset(cmbuf, 0, sizeof(cmbuf));
         msg.msg_control = cmbuf;
@@ -198,10 +226,16 @@ int main() {
         int n = recvmsg(sock, &msg, 0);
         if (n <= 0) continue;
 
+        // in_pktinfo: kernel fills this with the destination IP of the received packet.
+        // ipi_spec_dst = the specific destination IP (which interface got it)
+        // ipi_addr = the local address the socket is bound to
+        // ipi_ifindex = interface index number
         struct in_addr recv_ip = {0};
         for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
              cmsg != NULL;
              cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            // cmsghdr: control message header. cmsg_level=IPPROTO_IP, cmsg_type=IP_PKTINFO
+            // CMSG_DATA extracts the payload (struct in_pktinfo) from the control message
             if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO) {
                 struct in_pktinfo *pi = (struct in_pktinfo *)CMSG_DATA(cmsg);
                 if (pi->ipi_spec_dst.s_addr != 0) {
