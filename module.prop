@@ -1,0 +1,6 @@
+id=llmnr
+name=LLMNR Responder
+version=1.0
+versionCode=1
+author=opencode
+description=Answers LLMNR queries for "phone" with the phone RNDIS IP
